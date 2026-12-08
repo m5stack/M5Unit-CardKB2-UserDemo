@@ -33,7 +33,7 @@ static const char *TAG = "bsp/i2c";
 #define I2C_SLAVE_RX_BUF_LEN       32      // 接收缓冲区长度
 
 // 按键队列配置
-#define KEY_QUEUE_SIZE             32      // 队列大小
+#define KEY_QUEUE_SIZE             256     // 按键队列；Fn+Space 无人机报文一次可能超过 32 字节
 
 // 按键队列结构（环形缓冲区）
 typedef struct {

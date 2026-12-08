@@ -2,6 +2,7 @@
 // Includes
 //==============================================
 #include "app_factory.h"
+#include <stdio.h>
 #include "app_production_test.h"
 #include "bsp_keyboard.h"
 #include "bsp_rgb_led.h"
@@ -9,6 +10,7 @@
 #include "bsp_uart.h"
 #include "bsp_i2c.h"
 #include "bsp_espnow.h"
+#include "bsp_drone_scan.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "nvs.h"
@@ -38,6 +40,7 @@ static bool caps_locked = false;
 static bool caps_hold = false;
 static bool pending_click = false;
 static bool fn_pressed = false;
+static bool drone_listening = false;
 static bool sym_pressed = false;  // Sym 键按下状态（用于组合键检测）
 static bool sym_mode = false;     // Sym 模式开关状态（用于符号输入）
 static TaskHandle_t led_delay_task_handle = NULL;
@@ -141,10 +144,15 @@ static void rgb_indicator_task(void *arg)
 
 static void app_update_led_state(void)
 {
-    // Fn -- Red，Caps -- Green，Sym -- Blue
+    // Fn -- Red，Caps -- Green，Sym -- Blue. Drone listen overrides with cyan.
     uint8_t r = fn_pressed ? 255 : 0;
     uint8_t g = app_is_caps_active() ? 255 : 0;
     uint8_t b = sym_mode ? 255 : 0;
+    if (drone_listening) {
+        r = 0;
+        g = 255;
+        b = 255;
+    }
     rgb_cmd_t cmd = {
         .type = RGB_CMD_SET_STATE,
         .r = r,
@@ -324,6 +332,66 @@ static void app_send_espnow_frame(uint8_t key_id, bool pressed)
     bsp_espnow_send(frame, sizeof(frame));
 }
 
+static SemaphoreHandle_t s_type_lock = NULL;
+
+static void app_type_drone_text(const char *text)
+{
+    const char *p;
+    if (text == NULL || text[0] == '\0') {
+        return;
+    }
+    if (s_type_lock == NULL) {
+        s_type_lock = xSemaphoreCreateMutex();
+    }
+    if (s_type_lock != NULL) {
+        xSemaphoreTake(s_type_lock, portMAX_DELAY);
+    }
+    printf("%s", text);
+    fflush(stdout);
+    app_led_blink_white(1);
+
+    if (g_mode == MODE_I2C) {
+        for (p = text; *p != '\0'; p++) {
+            uint8_t key = (*p == '\n') ? (uint8_t)KEYCODE_ENTER : (uint8_t)*p;
+            bsp_i2c_add_key(key);
+        }
+    } else if (g_mode == MODE_BLEHID && bsp_blehid_is_connected()) {
+        bsp_drone_scan_pause_for_typing();
+        bsp_blehid_tx_begin();
+        for (p = text; *p != '\0'; p++) {
+            if (bsp_blehid_send_key(*p) != ESP_OK) {
+                ESP_LOGW(TAG, "stopped drone text early");
+                break;
+            }
+        }
+        bsp_blehid_tx_end();
+        bsp_drone_scan_resume_after_typing();
+    } else if (g_mode == MODE_UART) {
+        bsp_uart_send_str(text);
+    } else if (g_mode == MODE_ESPNOW) {
+        size_t n = strlen(text);
+        if (n > 250) {
+            n = 250;
+        }
+        bsp_espnow_send((const uint8_t *)text, n);
+    }
+    if (s_type_lock != NULL) {
+        xSemaphoreGive(s_type_lock);
+    }
+}
+
+static void app_sync_drone_listen(void)
+{
+    bool want = fn_pressed && key_pressed[KEY_SPACE] && !sym_pressed;
+    if (want == drone_listening) {
+        return;
+    }
+    /* Cyan stays on for the whole hold. Scan success does not gate the LED. */
+    drone_listening = want;
+    bsp_drone_scan_set_enabled(want);
+    app_update_led_state();
+}
+
 //===================================================================================================
 // Key Handling Helpers
 //===================================================================================================
@@ -457,6 +525,11 @@ static void app_mode_apply(app_mode_t new_mode, bool save_nvs)
         return;
     }
 
+    /* Drop the scan before the mode switch tears the BLE stack down. */
+    drone_listening = false;
+    bsp_drone_scan_set_enabled(false);
+    bsp_drone_scan_stop();
+
     if (g_mode == MODE_PRODTEST) {
         app_production_test_set_enabled(false);
         app_production_test_deinit();
@@ -564,6 +637,12 @@ static void app_process_key_event(key_event_t *key_event)
     // USB 串口输出按键事件（仅真实按下/释放）
     if ((is_press || is_release) && !key_event->is_repeat) {
         app_print_key_event(key_event->button_index, is_press);
+    }
+
+    /* Fn+Space: listen for BT5 drone broadcasts instead of typing a space. */
+    if (key_event->button_index == KEY_SPACE && fn_pressed && !sym_pressed) {
+        app_sync_drone_listen();
+        return;
     }
 
     // Fn + Sym + 数字键切换模式（仅按下事件，忽略重复）
@@ -691,6 +770,7 @@ static void app_process_key_event(key_event_t *key_event)
         } else if (is_release) {
             fn_pressed = false;
         }
+        app_sync_drone_listen();
         app_update_led_state();
         return;
     }
@@ -751,6 +831,7 @@ static void app_process_key_event(key_event_t *key_event)
         } else if (is_release) {
             sym_pressed = false;
         }
+        app_sync_drone_listen();
         // 单击切换符号模式（仅在非组合键时）
         if (key_event->event == BUTTON_SINGLE_CLICK && !fn_pressed) {
             sym_mode = !sym_mode;
@@ -850,6 +931,8 @@ void app_factory(void *arg)
     }
 
     xTaskCreate(app_mode_switch, "mode_switch", 8192, NULL, 5, NULL);
+
+    bsp_drone_scan_set_text_cb(app_type_drone_text);
 
     app_mode_t init_mode = app_load_mode_from_nvs();
     app_mode_apply(init_mode, false);

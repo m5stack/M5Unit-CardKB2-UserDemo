@@ -32,4 +32,4 @@ direct_dependencies:
 - idf
 manifest_hash: d181cbae979e2a4195884d101aa2bd9d54059e652a36664cfc40a9fa26ec2dd7
 target: esp32c61
-version: 2.0.0
+version: 3.0.0
