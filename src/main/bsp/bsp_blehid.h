@@ -90,6 +90,13 @@ esp_err_t bsp_blehid_stop_advertising(void);
  * @param ch ASCII字符
  * @return ESP_OK 成功, 其他失败
  */
+/**
+ * Free the reserved HID block for a whole string, then take it back.
+ * send_key does not touch the reserve while a batch is open.
+ */
+void bsp_blehid_tx_begin(void);
+void bsp_blehid_tx_end(void);
+
 esp_err_t bsp_blehid_send_key(char ch);
 
 /**
@@ -117,6 +124,11 @@ ble_hid_state_t bsp_blehid_get_state(void);
  * @return true 已连接, false 未连接
  */
 bool bsp_blehid_is_connected(void);
+
+/**
+ * @brief BLE host is up (HID mode owns the controller)
+ */
+bool bsp_blehid_is_initialized(void);
 
 /**
  * @brief 注册 BLE HID 事件回调

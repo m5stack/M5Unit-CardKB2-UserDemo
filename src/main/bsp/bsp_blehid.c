@@ -6,6 +6,7 @@
  */
 
 #include "bsp_blehid.h"
+#include "bsp_drone_scan.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include "freertos/semphr.h"
 
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "esp_bt.h"
@@ -32,6 +34,51 @@
 
 static const char *TAG = "BLE_HID";
 
+/* One HID report needs two live buffers (~530 and ~538 bytes). Scan traffic
+ * chops the heap into holes smaller than that, and a failed alloc never
+ * completes, so the send waits forever. This block is held until the moment
+ * of the send, then taken back. */
+#define HID_TX_RESERVE 2048
+static void *s_tx_reserve = NULL;
+static bool s_tx_batch = false;
+
+static void hid_tx_reserve_ensure(void)
+{
+    if (s_tx_reserve == NULL) {
+        s_tx_reserve = malloc(HID_TX_RESERVE);
+    }
+}
+
+void bsp_blehid_tx_begin(void)
+{
+    if (s_tx_batch) {
+        return;
+    }
+    if (s_tx_reserve != NULL) {
+        free(s_tx_reserve);
+        s_tx_reserve = NULL;
+    }
+    s_tx_batch = true;
+}
+
+void bsp_blehid_tx_end(void)
+{
+    int i;
+    if (!s_tx_batch) {
+        return;
+    }
+    s_tx_batch = false;
+    for (i = 0; i < 25 && s_tx_reserve == NULL; i++) {
+        s_tx_reserve = malloc(HID_TX_RESERVE);
+        if (s_tx_reserve == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    if (s_tx_reserve == NULL) {
+        ESP_LOGW(TAG, "HID reserve lost");
+    }
+}
+
 // 设备名称缓冲区（包含 MAC 后缀）
 static char s_ble_device_name[32] = {0};
 
@@ -40,6 +87,12 @@ static void ble_hid_task_start_up(void);
 static void ble_hid_task_shut_down(void);
 
 static SemaphoreHandle_t ble_hidh_cb_semaphore = NULL;
+static esp_bt_status_t s_gap_status = ESP_BT_STATUS_SUCCESS;
+
+/* Legacy LE advertising commands lock the controller out of extended scan
+ * for the rest of the boot (HCI 0x0C). HID uses an extended set that still
+ * sends a legacy connectable PDU, so a phone can pair and we can scan. */
+#define HID_ADV_INSTANCE 0
 
 typedef struct {
     TaskHandle_t task_hdl;
@@ -173,14 +226,45 @@ static void char_to_code(uint8_t *buffer, char ch)
     }
 }
 
-static void send_keyboard(char c)
+static bool hid_tx_room(void)
+{
+    int i;
+    for (i = 0; i < 10; i++) {
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT) >= 1200) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return false;
+}
+
+static esp_err_t send_keyboard(char c)
 {
     static uint8_t buffer[8] = {0};
+    bool own_batch = !s_tx_batch;
+    if (own_batch) {
+        bsp_blehid_tx_begin();
+    }
+    if (!hid_tx_room()) {
+        ESP_LOGW(TAG, "HID heap too fragmented");
+        if (own_batch) {
+            bsp_blehid_tx_end();
+        }
+        return ESP_ERR_NO_MEM;
+    }
     char_to_code(buffer, c);
-    
+
+    /* Press and release are separate allocations. Wait so the first pair is
+     * freed before the second one starts, or the reserved hole splits. */
     esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 1, buffer, 8);
+    vTaskDelay(pdMS_TO_TICKS(25));
     memset(buffer, 0, sizeof(uint8_t) * 8);
     esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 1, buffer, 8);
+    vTaskDelay(pdMS_TO_TICKS(25));
+    if (own_batch) {
+        bsp_blehid_tx_end();
+    }
+    return ESP_OK;
 }
 
 static void ble_hid_task_start_up(void)
@@ -267,16 +351,46 @@ static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, i
     }
 }
 
+static void gap_cmd_done(esp_bt_status_t status)
+{
+    s_gap_status = status;
+    if (ble_hidh_cb_semaphore != NULL) {
+        xSemaphoreGive(ble_hidh_cb_semaphore);
+    }
+}
+
+static int gap_cmd_wait(void)
+{
+    if (ble_hidh_cb_semaphore == NULL) {
+        return -1;
+    }
+    if (xSemaphoreTake(ble_hidh_cb_semaphore, pdMS_TO_TICKS(1500)) != pdTRUE) {
+        return -1;
+    }
+    return s_gap_status == ESP_BT_STATUS_SUCCESS ? 0 : -1;
+}
+
 static void ble_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
+    bsp_drone_scan_handle_gap(event, param);
     switch (event) {
-    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
-        ESP_LOGV(TAG, "BLE GAP ADV_DATA_SET_COMPLETE");
+    case ESP_GAP_BLE_EXT_ADV_SET_PARAMS_COMPLETE_EVT:
+        gap_cmd_done(param->ext_adv_set_params.status);
         break;
 
-    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-        ESP_LOGV(TAG, "BLE GAP ADV_START_COMPLETE");
-        s_ble_hid_state = BLE_HID_STATE_ADVERTISING;
+    case ESP_GAP_BLE_EXT_ADV_DATA_SET_COMPLETE_EVT:
+        gap_cmd_done(param->ext_adv_data_set.status);
+        break;
+
+    case ESP_GAP_BLE_EXT_ADV_START_COMPLETE_EVT:
+        if (param->ext_adv_start.status == ESP_BT_STATUS_SUCCESS && s_ble_hid_state != BLE_HID_STATE_CONNECTED) {
+            s_ble_hid_state = BLE_HID_STATE_ADVERTISING;
+        }
+        gap_cmd_done(param->ext_adv_start.status);
+        break;
+
+    case ESP_GAP_BLE_EXT_ADV_STOP_COMPLETE_EVT:
+        gap_cmd_done(param->ext_adv_stop.status);
         break;
 
     case ESP_GAP_BLE_AUTH_CMPL_EVT:
@@ -316,28 +430,51 @@ static void ble_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_p
     }
 }
 
+static uint8_t s_hid_adv_raw[31];
+static uint8_t s_hid_adv_raw_len;
+
+static void build_hid_adv_raw(uint16_t appearance, const char *device_name)
+{
+    uint8_t *p = s_hid_adv_raw;
+    size_t name_len = strlen(device_name);
+    /* flags + HID UUID + appearance + name must stay inside a legacy PDU */
+    if (name_len > 18) {
+        name_len = 18;
+    }
+    *p++ = 0x02;
+    *p++ = 0x01;
+    *p++ = 0x06;
+    *p++ = 0x03;
+    *p++ = 0x03;
+    *p++ = 0x12;
+    *p++ = 0x18;
+    *p++ = 0x03;
+    *p++ = 0x19;
+    *p++ = (uint8_t)appearance;
+    *p++ = (uint8_t)(appearance >> 8);
+    *p++ = (uint8_t)(name_len + 1);
+    *p++ = 0x09;
+    memcpy(p, device_name, name_len);
+    p += name_len;
+    s_hid_adv_raw_len = (uint8_t)(p - s_hid_adv_raw);
+}
+
 static esp_err_t esp_hid_ble_gap_adv_init(uint16_t appearance, const char *device_name)
 {
     esp_err_t ret;
-
-    const uint8_t hidd_service_uuid128[] = {
-        0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00, 0x12, 0x18, 0x00, 0x00,
-    };
-
-    esp_ble_adv_data_t ble_adv_data = {
-        .set_scan_rsp = false,
-        .include_name = true,
-        .include_txpower = true,
-        .min_interval = 0x0006,
-        .max_interval = 0x0010,
-        .appearance = appearance,
-        .manufacturer_len = 0,
-        .p_manufacturer_data = NULL,
-        .service_data_len = 0,
-        .p_service_data = NULL,
-        .service_uuid_len = sizeof(hidd_service_uuid128),
-        .p_service_uuid = (uint8_t *)hidd_service_uuid128,
-        .flag = 0x6,
+    esp_ble_gap_ext_adv_params_t adv_params = {
+        .type = ESP_BLE_GAP_SET_EXT_ADV_PROP_LEGACY_IND,
+        .interval_min = 0x20,
+        .interval_max = 0x30,
+        .channel_map = ADV_CHNL_ALL,
+        .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
+        .filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+        .primary_phy = ESP_BLE_GAP_PHY_1M,
+        .max_skip = 0,
+        .secondary_phy = ESP_BLE_GAP_PHY_1M,
+        .sid = 0,
+        .scan_req_notif = false,
+        .tx_power = EXT_ADV_TX_PWR_NO_PREFERENCE,
     };
 
     esp_ble_auth_req_t auth_req = ESP_LE_AUTH_BOND;
@@ -382,25 +519,39 @@ static esp_err_t esp_hid_ble_gap_adv_init(uint16_t appearance, const char *devic
         return ret;
     }
 
-    if ((ret = esp_ble_gap_config_adv_data(&ble_adv_data)) != ESP_OK) {
-        ESP_LOGE(TAG, "GAP config_adv_data failed: %d", ret);
+    build_hid_adv_raw(appearance, device_name);
+    xSemaphoreTake(ble_hidh_cb_semaphore, 0);
+    if ((ret = esp_ble_gap_ext_adv_set_params(HID_ADV_INSTANCE, &adv_params)) != ESP_OK) {
+        ESP_LOGE(TAG, "ext adv set params failed: %s", esp_err_to_name(ret));
         return ret;
     }
+    if (gap_cmd_wait() != 0) {
+        ESP_LOGE(TAG, "ext adv params rejected, status %d", (int)s_gap_status);
+        return ESP_FAIL;
+    }
 
-    return ret;
+    xSemaphoreTake(ble_hidh_cb_semaphore, 0);
+    if ((ret = esp_ble_gap_config_ext_adv_data_raw(HID_ADV_INSTANCE, s_hid_adv_raw_len, s_hid_adv_raw)) != ESP_OK) {
+        ESP_LOGE(TAG, "ext adv data failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    if (gap_cmd_wait() != 0) {
+        ESP_LOGE(TAG, "ext adv data rejected, status %d", (int)s_gap_status);
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
 }
 
 static esp_err_t esp_hid_ble_gap_adv_start(void)
 {
-    static esp_ble_adv_params_t hidd_adv_params = {
-        .adv_int_min        = 0x20,
-        .adv_int_max        = 0x30,
-        .adv_type           = ADV_TYPE_IND,
-        .own_addr_type      = BLE_ADDR_TYPE_PUBLIC,
-        .channel_map        = ADV_CHNL_ALL,
-        .adv_filter_policy  = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+    /* Called from the BT event task, so this must not wait on the GAP callback. */
+    static const esp_ble_gap_ext_adv_t adv = {
+        .instance = HID_ADV_INSTANCE,
+        .duration = 0,
+        .max_events = 0,
     };
-    return esp_ble_gap_start_advertising(&hidd_adv_params);
+    return esp_ble_gap_ext_adv_start(1, &adv);
 }
 
 static esp_err_t init_low_level(uint8_t mode)
@@ -484,6 +635,7 @@ esp_err_t bsp_blehid_init(void)
     }
 
     esp_err_t ret;
+    hid_tx_reserve_ensure();
 
     // 生成带 MAC 后缀的设备名称
     uint8_t mac[6];
@@ -572,10 +724,21 @@ esp_err_t bsp_blehid_start_advertising(void)
 
 esp_err_t bsp_blehid_stop_advertising(void)
 {
+    static const uint8_t inst = HID_ADV_INSTANCE;
+    esp_err_t ret;
     if (!s_ble_hid_initialized) {
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_ble_gap_stop_advertising();
+    xSemaphoreTake(ble_hidh_cb_semaphore, 0);
+    ret = esp_ble_gap_ext_adv_stop(1, &inst);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (gap_cmd_wait() != 0) {
+        ESP_LOGW(TAG, "ext adv stop status %d", (int)s_gap_status);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 esp_err_t bsp_blehid_send_key(char ch)
@@ -590,8 +753,7 @@ esp_err_t bsp_blehid_send_key(char ch)
         return ESP_ERR_INVALID_STATE;
     }
 
-    send_keyboard(ch);
-    return ESP_OK;
+    return send_keyboard(ch);
 }
 
 esp_err_t bsp_blehid_send_keycode(uint8_t modifier, uint8_t keycode)
@@ -655,6 +817,11 @@ ble_hid_state_t bsp_blehid_get_state(void)
 bool bsp_blehid_is_connected(void)
 {
     return s_ble_hid_state == BLE_HID_STATE_CONNECTED;
+}
+
+bool bsp_blehid_is_initialized(void)
+{
+    return s_ble_hid_initialized;
 }
 
 esp_err_t bsp_blehid_register_event_cb(ble_hid_event_cb_t cb)
